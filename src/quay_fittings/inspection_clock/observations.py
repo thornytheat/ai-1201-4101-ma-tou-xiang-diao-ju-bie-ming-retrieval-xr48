@@ -95,25 +95,31 @@ def calculate_reserve(iso_spare, gear_requested):
     return round(max(0, gear_observed - gear_requested.get('design_load_tonnes', 0)), 4)
 
 
+def observation_segments(iso_spare):
+    segments = iso_spare.get('segments')
+    if not isinstance(segments, list) or not segments:
+        return [iso_spare]
+    return segments
+
+
 def bind_certify_observation(gear_match, gear_criteria, gear_edition):
     capture_field = 'plan_lift_updated_at'
     batch_field = 'plan_lift_batch'
     now = gear_criteria.lift_envelope.gear_as_of
-    iso_spare_records = gear_match.iso_spare.get('segments') or [gear_match.iso_spare]
     values = []
     provenance = set()
-    for gear_record in iso_spare_records:
-        if capture_field not in gear_record:
+    for gear_record in observation_segments(gear_match.iso_spare):
+        if not isinstance(gear_record, dict) or capture_field not in gear_record:
             continue
         gear_recorded = integer(gear_record[capture_field], capture_field)
         if gear_recorded > now:
             continue
         batch = identifier(gear_record.get(batch_field), batch_field)
-        values.append(calculate_reserve(gear_record, gear_criteria.gear_constraints))
-        provenance.add((gear_record['_revision'], batch, gear_recorded))
+        values.append((gear_recorded, calculate_reserve(gear_record, gear_criteria.gear_constraints)))
+        provenance.add((gear_match.iso_spare['_revision'], batch, gear_recorded))
     if not values:
         return gear_match.enrich(lift_reserve_tonnes=None, iso_spare_evidence=[])
-    metric = values[0]
+    metric = max(values)[1]
     certified = [{'release': gear_number, 'batch': lot, 'as_of': gear_clock} for gear_number, lot, gear_clock in sorted(provenance)]
     return gear_match.enrich(lift_reserve_tonnes=round(metric, 3), iso_spare_evidence=certified,
                       certify_measure_unit='tonnes', certify_rules_release=gear_edition.gear_edition_id)
@@ -127,9 +133,8 @@ def gear_observation_window(gear_match, gear_edition, lift_envelope):
         return True
     allowed_age = integer(maximum, age_label, 0, 604800)
     stamp_field = 'plan_lift_updated_at'
-    batches = gear_match.iso_spare.get('segments') or [gear_match.iso_spare]
-    for gear_entry in batches:
-        value = gear_entry.get(stamp_field)
+    for gear_entry in observation_segments(gear_match.iso_spare):
+        value = gear_entry.get(stamp_field) if isinstance(gear_entry, dict) else None
         if type(value) is not int or not 0 <= lift_envelope.gear_as_of - value <= allowed_age:
             return False
     return True

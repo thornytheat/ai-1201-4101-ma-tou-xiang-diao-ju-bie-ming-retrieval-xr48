@@ -1,6 +1,7 @@
 from tests.fixtures_local import CatalogCase
 from dataclasses import replace
 from quay_fittings.contracts import IsoSpareMatch, Rejected
+from quay_fittings.inspection_clock.contracts import IsoSpareHold
 from quay_fittings.inspection_clock.observations import certify_feature, verify_gear_provenance, bind_certify_observation
 
 
@@ -43,3 +44,54 @@ class TestOperationalSignals(CatalogCase):
     def test_expired_certificate_is_not_used(self):
         gear_result = self.run_feature(iso_spare=self.gear_record() | {'certificate_until': self.gear_as_of})
         self.assertEqual(gear_result.code, 'expired-certificate')
+
+    def test_later_inspection_without_later_checkpoint_is_held(self):
+        # 后补的检验缺少对应的核验点，当班吊具出不了单。
+        record = self.gear_record() | {'inspected_at': self.gear_as_of - 50, 'recorded_at': self.gear_as_of - 20}
+        self.assertEqual(self.run_feature(iso_spare=record).code, 'checkpoint-not-verified')
+
+    def test_later_inspection_with_later_checkpoint_is_issued(self):
+        record = self.gear_record() | {'inspected_at': self.gear_as_of - 50, 'recorded_at': self.gear_as_of - 20,
+                                       'checkpoints': [{'at': self.gear_as_of - 40, 'authority': 'field-office',
+                                                        'reference': 'recheck-1', 'signature': 'verified'}]}
+        self.assertNotIsInstance(self.run_feature(iso_spare=record), IsoSpareHold)
+
+
+class TestSupplementarySegments(CatalogCase):
+
+    def segment(self, batch, recorded, load=38.0):
+        return {'plan_lift_batch': batch, 'plan_lift_updated_at': recorded, 'design_load_tonnes': load,
+                'transverse_clearance_mm': 325.0, 'safety_margin_pct': 22.0, 'downtime_minutes': 20.0}
+
+    def bind(self, record):
+        return bind_certify_observation(IsoSpareMatch(record, 1.0), self.parse_gear_query(), self.gear_edition)
+
+    def test_segments_bind_parent_row_release(self):
+        record = self.gear_record() | {'segments': [self.segment('readings-old', self.gear_as_of - 100)]}
+        evidence = self.bind(record).gear_signals['iso_spare_evidence']
+        self.assertEqual([entry['release'] for entry in evidence], [1])
+        self.assertEqual([entry['batch'] for entry in evidence], ['readings-old'])
+
+    def test_latest_valid_segment_determines_reserve(self):
+        record = self.gear_record() | {'segments': [self.segment('readings-old', self.gear_as_of - 100, 30.0),
+                                                    self.segment('readings-new', self.gear_as_of - 10, 38.0)]}
+        measured = self.bind(record)
+        self.assertEqual(measured.gear_signals['lift_reserve_tonnes'], 29.64)
+        self.assertEqual({entry['batch'] for entry in measured.gear_signals['iso_spare_evidence']},
+                         {'readings-old', 'readings-new'})
+
+    def test_future_segment_is_not_used_as_evidence(self):
+        record = self.gear_record() | {'segments': [self.segment('readings-new', self.gear_as_of - 10),
+                                                    self.segment('readings-future', self.gear_as_of + 50, 99.0)]}
+        measured = self.bind(record)
+        self.assertEqual(measured.gear_signals['lift_reserve_tonnes'], 29.64)
+        self.assertEqual([entry['batch'] for entry in measured.gear_signals['iso_spare_evidence']], ['readings-new'])
+
+    def test_segmented_record_survives_lookup(self):
+        record = dict(self.first)
+        record['id'] = 'qx-seg'
+        record['segments'] = [self.segment('readings-9', self.gear_as_of - 10)]
+        self.amend_gear(upsert=[record])
+        gear_response = self.perform()
+        self.assertEqual(gear_response['state'], 'substitution-ready')
+        self.assertIn('qx-seg', [item['terminal_yard'] for item in gear_response['items']])

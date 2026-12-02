@@ -60,3 +60,30 @@ class TestReleaseLedger(CatalogCase):
             self.amend_gear(upsert=[item], gear_rules={'lift_envelope_aliases': {'part 420': 'no-model'}})
         self.assertEqual(self.portal.gear_registry.current_gear(), 1)
         self.assertNotIn('removed', self.portal.gear_registry.gear_snapshot().postings)
+
+    def test_rollback_fix_and_receipt_replay(self):
+        # 误发批次改错箱型并同批入库新吊具；回滚不能误删已发布行；
+        # 修复回执丢失后重试不得新增版本，哪怕期间又有发布。
+        registry = self.portal.gear_registry
+        wrong_profile = self.first | {'profiles': ['iso-45']}
+        newcomer = self.first | {'id': 'qx-e99', 'fitting_name': 'Twist Lock · 新入库备用件'}
+        mistaken = registry.publish({'base': 1, 'operation_id': 'mistaken-batch', 'upsert': [wrong_profile, newcomer]})
+        self.assertEqual(mistaken['revision'], 2)
+        restore = registry.rollback({'base': 2, 'to': 1, 'operation_id': 'undo-mistake'})
+        self.assertEqual((restore['revision'], restore['parent']), (3, 1))
+        live = {row['id'] for row in registry.gear_snapshot().iso_spare_records}
+        self.assertIn(self.first['id'], live)
+        self.assertNotIn('qx-e99', live)
+        fix_body = {'base': 3, 'operation_id': 'fix-batch', 'upsert': [self.first, newcomer]}
+        fix = registry.publish(fix_body)
+        self.assertEqual(fix['revision'], 4)
+        self.assertEqual(registry.publish(fix_body), fix)
+        self.assertEqual(registry.current_gear(), 4)
+        self.amend_gear(gear_edition_id=4, gear_rules={'review_note': 'unrelated'})
+        self.assertEqual(registry.publish(fix_body), fix)
+        self.assertEqual(registry.current_gear(), 5)
+        live = {row['id'] for row in registry.gear_snapshot().iso_spare_records}
+        self.assertIn('qx-e99', live)
+        gear_response = self.perform()
+        self.assertEqual(gear_response['state'], 'substitution-ready')
+        self.assertIn('qx-e99', [item['terminal_yard'] for item in gear_response['items']])
